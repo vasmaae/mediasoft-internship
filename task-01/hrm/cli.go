@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 )
 
 const (
@@ -17,77 +20,94 @@ const (
 	actionList
 )
 
+const clearScreen = "\033[H\033[2J"
+
 type CLI struct {
-	input  *bufio.Reader
-	output io.Writer
-	repo   EmployeeRepository
+	input        *bufio.Reader
+	output       io.Writer
+	repo         EmployeeRepository
+	lastResponse string
 }
 
 func NewCLI(input io.Reader, output io.Writer, repo EmployeeRepository) *CLI {
 	return &CLI{
-		input:  bufio.NewReader(input),
-		output: output,
-		repo:   repo,
+		input:        bufio.NewReader(input),
+		output:       output,
+		repo:         repo,
+		lastResponse: "",
 	}
 }
 
-func (cli *CLI) Run() {
+func (cli *CLI) Run(ctx context.Context) {
 	for {
-		cli.printMenu()
+		cli.render()
 
-		action, err := cli.readInt("Выберите действие: ")
+		action, err := cli.readInt(ctx, "Действие: ")
+		if errors.Is(err, context.Canceled) {
+			cli.shutdown()
+			return
+		}
 		if errors.Is(err, io.EOF) {
+			fmt.Fprintln(cli.output, "Последний ответ:")
 			return
 		}
 		if err != nil {
-			cli.printError("Ошибка", err)
+			cli.lastResponse = formatError(err)
 			continue
 		}
 
 		if action == actionExit {
-			fmt.Fprintln(cli.output, "До свидания!")
+			cli.shutdown()
 			return
 		}
 
-		if err := cli.execute(action); err != nil && !errors.Is(err, io.EOF) {
-			cli.printError("Ошибка", err)
+		response, err := cli.execute(ctx, action)
+		if errors.Is(err, context.Canceled) {
+			cli.shutdown()
+			return
 		}
-		fmt.Fprintln(cli.output)
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if err != nil {
+			cli.lastResponse = formatError(err)
+			continue
+		}
+		cli.lastResponse = response
 	}
 }
 
-func (cli *CLI) execute(action int) error {
+func (cli *CLI) execute(ctx context.Context, action int) (string, error) {
 	switch action {
 	case actionCreate:
-		return cli.createEmployee()
+		return cli.createEmployee(ctx)
 	case actionFind:
-		return cli.findEmployee()
+		return cli.findEmployee(ctx)
 	case actionRemove:
-		return cli.removeEmployee()
+		return cli.removeEmployee(ctx)
 	case actionList:
-		cli.printEmployees(cli.repo.GetAllEmployees())
-		return nil
+		return formatEmployees(cli.repo.GetAllEmployees()), nil
 	default:
-		return ErrUnknownAction
+		return "", ErrUnknownAction
 	}
 }
 
-func (cli *CLI) createEmployee() error {
-	name, err := cli.readText("Имя: ")
+func (cli *CLI) createEmployee(ctx context.Context) (string, error) {
+	name, err := cli.readText(ctx, "Имя: ")
 	if err != nil {
-		return err
+		return "", err
 	}
-	age, err := cli.readInt("Возраст: ")
+	age, err := cli.readInt(ctx, "Возраст: ")
 	if err != nil {
-		return err
+		return "", err
 	}
-	position, err := cli.readText("Должность: ")
+	position, err := cli.readText(ctx, "Должность: ")
 	if err != nil {
-		return err
+		return "", err
 	}
-	salary, err := cli.readInt("Зарплата: ")
+	salary, err := cli.readInt(ctx, "Зарплата: ")
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	employee, err := cli.repo.CreateEmployee(CreateEmployee{
@@ -97,74 +117,82 @@ func (cli *CLI) createEmployee() error {
 		Salary:   salary,
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	fmt.Fprintf(cli.output, "Сотрудник добавлен, ID: %d\n", employee.Id)
-	return nil
+	return fmt.Sprintf("Сотрудник добавлен, ID: %d", employee.Id), nil
 }
 
-func (cli *CLI) findEmployee() error {
-	id, err := cli.readInt("ID сотрудника: ")
+func (cli *CLI) findEmployee(ctx context.Context) (string, error) {
+	id, err := cli.readInt(ctx, "ID сотрудника: ")
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	employee, err := cli.repo.GetEmployee(id)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	cli.printEmployees([]Employee{employee})
-	return nil
+	return formatEmployees([]Employee{employee}), nil
 }
 
-func (cli *CLI) removeEmployee() error {
-	id, err := cli.readInt("ID сотрудника: ")
+func (cli *CLI) removeEmployee(ctx context.Context) (string, error) {
+	id, err := cli.readInt(ctx, "ID сотрудника: ")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := cli.repo.RemoveEmployee(id); err != nil {
-		return err
+		return "", err
 	}
 
-	fmt.Fprintln(cli.output, "Сотрудник удалён.")
-	return nil
+	return "Сотрудник удалён.", nil
 }
 
-func (cli *CLI) printMenu() {
-	fmt.Fprintln(cli.output, "Микро HRM")
-	fmt.Fprintln(cli.output, "1. Добавить сотрудника")
-	fmt.Fprintln(cli.output, "2. Найти сотрудника")
-	fmt.Fprintln(cli.output, "3. Удалить сотрудника")
-	fmt.Fprintln(cli.output, "4. Показать всех сотрудников")
-	fmt.Fprintln(cli.output, "0. Выйти")
+func (cli *CLI) render() {
+	fmt.Fprint(cli.output, clearScreen)
+	fmt.Fprintln(cli.output, "┌─────────────────────────────────┐")
+	fmt.Fprintln(cli.output, "│               HRM               │")
+	fmt.Fprintln(cli.output, "├─────────────────────────────────┤")
+	fmt.Fprintln(cli.output, "│ 1. Добавить сотрудника          │")
+	fmt.Fprintln(cli.output, "│ 2. Найти сотрудника             │")
+	fmt.Fprintln(cli.output, "│ 3. Удалить сотрудника           │")
+	fmt.Fprintln(cli.output, "│ 4. Показать всех сотрудников    │")
+	fmt.Fprintln(cli.output, "│ 0. Выйти                        │")
+	fmt.Fprintln(cli.output, "└─────────────────────────────────┘")
+	fmt.Fprintln(cli.output)
+	fmt.Fprintln(cli.output, cli.lastResponse)
+	fmt.Fprintln(cli.output)
 }
 
-func (cli *CLI) printEmployees(employees []Employee) {
-	if len(employees) == 0 {
-		fmt.Fprintln(cli.output, "Список сотрудников пуст.")
-		return
-	}
-
-	fmt.Fprintln(cli.output, "ID\tИмя\tВозраст\tДолжность\tЗарплата")
-	for _, employee := range employees {
-		fmt.Fprintf(
-			cli.output,
-			"%d\t%s\t%d\t%s\t%d\n",
-			employee.Id,
-			employee.Name,
-			employee.Age,
-			employee.Position,
-			employee.Salary,
-		)
-	}
+func (cli *CLI) shutdown() {
+	cli.lastResponse = "До свидания!"
+	cli.render()
 }
 
-func (cli *CLI) readText(prompt string) (string, error) {
+type readResult struct {
+	value string
+	err   error
+}
+
+func (cli *CLI) readText(ctx context.Context, prompt string) (string, error) {
 	fmt.Fprint(cli.output, prompt)
 
-	value, err := cli.input.ReadString('\n')
+	result := make(chan readResult, 1)
+	go func() {
+		value, err := cli.input.ReadString('\n')
+		result <- readResult{value: value, err: err}
+	}()
+
+	var value string
+	var err error
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case read := <-result:
+		value, err = read.value, read.err
+	}
+
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
@@ -179,8 +207,8 @@ func (cli *CLI) readText(prompt string) (string, error) {
 	return "", ErrEmptyValue
 }
 
-func (cli *CLI) readInt(prompt string) (int, error) {
-	value, err := cli.readText(prompt)
+func (cli *CLI) readInt(ctx context.Context, prompt string) (int, error) {
+	value, err := cli.readText(ctx, prompt)
 	if err != nil {
 		return 0, err
 	}
@@ -192,6 +220,30 @@ func (cli *CLI) readInt(prompt string) (int, error) {
 	return number, nil
 }
 
-func (cli *CLI) printError(prefix string, err error) {
-	fmt.Fprintf(cli.output, "%s: %v\n\n", prefix, err)
+func formatEmployees(employees []Employee) string {
+	if len(employees) == 0 {
+		return "Список сотрудников пуст."
+	}
+
+	var buffer bytes.Buffer
+	table := tabwriter.NewWriter(&buffer, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(table, "ID\tИмя\tВозраст\tДолжность\tЗарплата")
+	for _, employee := range employees {
+		fmt.Fprintf(
+			table,
+			"%d\t%s\t%d\t%s\t%d\n",
+			employee.Id,
+			employee.Name,
+			employee.Age,
+			employee.Position,
+			employee.Salary,
+		)
+	}
+	_ = table.Flush()
+
+	return strings.TrimRight(buffer.String(), "\n")
+}
+
+func formatError(err error) string {
+	return "Ошибка: " + err.Error()
 }
